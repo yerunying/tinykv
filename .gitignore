@@ -1,7 +1,35 @@
-.idea*
-.vscode*
+# ===== 编辑器 / IDE =====
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+
+# ===== 本地工具配置（Claude Code 等）=====
+.claude/
+
+# ===== 构建产物 =====
+bin/
+_tools/
+/vendor/
 node/node
 unikv/unikv
-bin/*
-_tools
-/vendor
+tinykv-server
+tinyscheduler-server
+*.exe
+
+# ===== Go 测试 / 性能分析产物 =====
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+
+# ===== 日志 =====
+*.log
+
+# ===== 操作系统生成的文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini
