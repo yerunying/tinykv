@@ -67,15 +67,36 @@ type Ready struct {
 }
 
 // RawNode is a wrapper of Raft.
+// RawNode是一个Raft实例！也就是集群里的一个成员！！！
 type RawNode struct {
 	Raft *Raft
-	// Your Data Here (2A).
+	// 上一次交给上层的状态，用来判断这次是否有“变化”需要上报：
+	prevSoftSt *SoftState // 易失状态：lead（当前leader的节点ID）/自己的角色身份
+	prevHardSt pb.HardState // 持久状态：term/vote/commit
 }
 
 // NewRawNode returns a new RawNode given configuration and a list of raft peers.
 func NewRawNode(config *Config) (*RawNode, error) {
-	// Your Code Here (2A).
-	return nil, nil
+	r := newRaft(config)
+	rn := &RawNode{Raft: r}
+	// 记住初始状态，这样第一次Ready不会重复上报SoftState/HardState
+	rn.prevSoftSt = rn.softState()
+	rn.prevHardSt = rn.hardState()
+	return rn, nil
+}
+
+// softState取当前易失状态
+func (rn *RawNode) softState() *SoftState {
+	return &SoftState{Lead: rn.Raft.Lead, RaftState: rn.Raft.State}
+}
+
+// hardState取当前必须持久化的状态
+func (rn *RawNode) hardState() pb.HardState {
+	return pb.HardState{
+		Term:   rn.Raft.Term,
+		Vote:   rn.Raft.Vote,
+		Commit: rn.Raft.RaftLog.committed,
+	}
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -140,22 +161,109 @@ func (rn *RawNode) Step(m pb.Message) error {
 	return ErrStepPeerNotFound
 }
 
+// softStateEqual比较两个SoftState，null安全
+func softStateEqual(a, b *SoftState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Lead == b.Lead && a.RaftState == b.RaftState
+}
+
 // Ready returns the current point-in-time state of this RawNode.
+// Ready就是把Raft攒在内存里的东西（待发消息、待apply等）一次性交出来
 func (rn *RawNode) Ready() Ready {
-	// Your Code Here (2A).
-	return Ready{}
+	r := rn.Raft
+
+	rd := Ready{
+		Entries:          r.RaftLog.unstableEntries(), // 还没落盘的日志
+		CommittedEntries: r.RaftLog.nextEnts(),        // 已提交但还没 apply 的
+		Messages:         r.msgs,                      // 待发送的消息
+	}
+
+	// 只有发生变化的状态才上报
+	if softSt := rn.softState(); !softStateEqual(softSt, rn.prevSoftSt) {
+		rd.SoftState = softSt
+	}
+	if hardSt := rn.hardState(); !isHardStateEqual(hardSt, rn.prevHardSt) {
+		rd.HardState = hardSt
+	}
+	// 2C: 有待应用的快照
+	if r.RaftLog.pendingSnapshot != nil {
+		rd.Snapshot = *r.RaftLog.pendingSnapshot
+	}
+
+	// 记住这次报了什么，下次才能算增量
+	rn.prevSoftSt = rn.softState()
+	rn.prevHardSt = rn.hardState()
+
+	// 消息已经交出去了，清空避免下次重复发送
+	r.msgs = nil
+
+	return rd
 }
 
 // HasReady called when RawNode user need to check if any Ready pending.
+// 判断有没有已经Ready的东西
 func (rn *RawNode) HasReady() bool {
-	// Your Code Here (2A).
+	r := rn.Raft
+
+	// 角色/leader变了
+	if !softStateEqual(rn.softState(), rn.prevSoftSt) {
+		return true
+	}
+	// term/vote/commit变了（且不是全零）
+	if hardSt := rn.hardState(); !IsEmptyHardState(hardSt) && !isHardStateEqual(hardSt, rn.prevHardSt) {
+		return true
+	}
+	// 有日志要落盘、有日志要 apply、有消息要发
+	if len(r.msgs) > 0 ||
+		len(r.RaftLog.unstableEntries()) > 0 ||
+		len(r.RaftLog.nextEnts()) > 0 {
+		return true
+	}
+	// 2C: 有待应用的快照
+	if r.RaftLog.pendingSnapshot != nil {
+		return true
+	}
 	return false
 }
 
 // Advance notifies the RawNode that the application has applied and saved progress in the
 // last Ready results.
 func (rn *RawNode) Advance(rd Ready) {
-	// Your Code Here (2A).
+	l := rn.Raft.RaftLog
+
+	// 这批日志已经落盘（指令被保存了）了 → 持久化进度前进
+	// 没写盘就不能前进，否则崩溃后这段日志会永久丢失
+	if n := len(rd.Entries); n > 0 {
+		if last := rd.Entries[n-1].Index; last > l.stabled {
+			l.stabled = last
+		}
+	}
+
+	// 这批条目已经apply（指令被执行了）了 → 应用进度前进
+	if n := len(rd.CommittedEntries); n > 0 {
+		if last := rd.CommittedEntries[n-1].Index; last > l.applied {
+			l.applied = last
+		}
+	}
+
+	// 2C: 快照已经装好了，清掉待应用标记，并把进度直接推到快照位置
+	if !IsEmptySnap(&rd.Snapshot) {
+		idx := rd.Snapshot.Metadata.Index
+		if l.pendingSnapshot != nil && l.pendingSnapshot.Metadata.Index <= idx {
+			l.pendingSnapshot = nil
+		}
+		if idx > l.stabled {
+			l.stabled = idx
+		}
+		if idx > l.applied {
+			l.applied = idx
+		}
+		if idx > l.committed {
+			l.committed = idx
+		}
+	}
 }
 
 // GetProgress return the Progress of this node and its peers, if this

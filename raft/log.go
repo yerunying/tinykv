@@ -55,8 +55,34 @@ type RaftLog struct {
 // newLog returns log using the given storage. It recovers the log
 // to the state that it just commits and applies the latest snapshot.
 func newLog(storage Storage) *RaftLog {
-	// Your Code Here (2A).
-	return nil
+	// FirstIndex和LastIndex是日志的序号，标识一条日志的“位置”
+	// FirstIndex是“已压缩”（内容已删，只能看快照）的后一位
+	// LastIndex是storage里的最大index，也是“已持久化”（落到storage本地磁盘）的最后一个日志的编号
+	firstIndex, err := storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	lastIndex, err := storage.LastIndex()
+	if err != nil {
+		panic(err)
+	}
+	// committed是“提交”，集群中Leader负责将日志commit到所有机器中待执行，机器收到后要ACK
+	// applied是“执行”，就是机器自己已经执行完了这条日志
+	l := &RaftLog{
+		storage:   storage,
+		committed: firstIndex - 1, // 最高的被集群中多数派确认的index
+		applied:   firstIndex - 1, // 最高的已经应用到状态机（状态机可以理解为日志的执行过程）的index
+		stabled:   lastIndex,      // 最高的已持久化到本地的index
+	}
+	// entries存"尚未压缩的全部条目"，包括已经在storage里的那些
+	if firstIndex <= lastIndex {
+		ents, err := storage.Entries(firstIndex, lastIndex+1)
+		if err != nil {
+			panic(err)
+		}
+		l.entries = ents
+	}
+	return l
 }
 
 // We need to compact the log entries in some point of time like
@@ -70,30 +96,133 @@ func (l *RaftLog) maybeCompact() {
 // note, exclude any dummy entries from the return value.
 // note, this is one of the test stub functions you need to implement.
 func (l *RaftLog) allEntries() []pb.Entry {
-	// Your Code Here (2A).
-	return nil
+	first := l.firstIndex()
+	last := l.LastIndex()
+	if first > last {
+		return nil
+	}
+	return l.slice(first, last+1)
 }
 
 // unstableEntries return all the unstable entries
 func (l *RaftLog) unstableEntries() []pb.Entry {
-	// Your Code Here (2A).
-	return nil
+	if len(l.entries) == 0 {
+		return nil
+	}
+	base := l.entries[0].Index
+
+	// 跳过index<=stabled的部分，剩下的都还没落盘。
+	off := 0
+	if l.stabled >= base {
+		off = int(l.stabled - base + 1)
+	}
+	if off > len(l.entries) {
+		off = len(l.entries)
+	}
+	return l.entries[off:]
 }
 
 // nextEnts returns all the committed but not applied entries
 func (l *RaftLog) nextEnts() (ents []pb.Entry) {
-	// Your Code Here (2A).
-	return nil
+	// 左开右闭：(applied, committed]
+	off := max(l.applied+1, l.firstIndex())
+	if off > l.committed {
+		return nil
+	}
+	return l.slice(off, l.committed+1)
 }
 
 // LastIndex return the last index of the log entries
 func (l *RaftLog) LastIndex() uint64 {
-	// Your Code Here (2A).
-	return 0
+	// 两种情况：
+	// 内存里有日志条目（指还未持久化到storage里的entries），则取entries的最后一个编号
+	if len(l.entries) > 0 {
+		return l.entries[len(l.entries)-1].Index
+	}
+	// 内存为空，则看storage就行！
+	last, err := l.storage.LastIndex()
+	if err != nil {
+		panic(err)
+	}
+	return last
+}
+
+// firstIndex returns the index of the first entry that is still readable.
+// Anything before it has been discarded and only survives inside a snapshot.
+func (l *RaftLog) firstIndex() uint64 {
+	// 两种情况：
+	// 收到快照后，直接跳到快照末尾的index+1
+	if l.pendingSnapshot != nil {
+		return l.pendingSnapshot.Metadata.Index + 1
+	}
+	// 否则直接取storage的左端点
+	first, err := l.storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	return first
+}
+
+// slice returns the entries in [lo, hi). Entries below the first in-memory one
+// are read from storage, the rest come from l.entries.
+func (l *RaftLog) slice(lo, hi uint64) []pb.Entry {
+	if lo >= hi {
+		return nil
+	}
+
+	var ents []pb.Entry
+
+	// 计算storage的右边界
+	storageHi := hi
+	if len(l.entries) > 0 && storageHi > l.entries[0].Index {
+		storageHi = l.entries[0].Index
+	}
+	// 从storage里取前半段
+	if lo < storageHi {
+		sents, err := l.storage.Entries(lo, storageHi)
+		if err != nil {
+			panic(err)
+		}
+		ents = append(ents, sents...)
+	}
+
+	// 再考虑内存里的后半段
+	if len(l.entries) > 0 {
+		base := l.entries[0].Index
+		// 计算内存里的左边界
+		memLo := lo
+		if memLo < base {
+			memLo = base
+		}
+		// 取后半段
+		if memLo < hi {
+			ents = append(ents, l.entries[memLo-base:hi-base]...)
+		}
+	}
+
+	return ents
 }
 
 // Term return the term of the entry in the given index
+// 返回编号为i的日志被Leader创建时的term（时间片号码）
+// 什么作用？由(index, term)唯一锚定一条日志，从而检测日志分叉：不同节点在同一个index上,存了不同的日志（term不同）
 func (l *RaftLog) Term(i uint64) (uint64, error) {
-	// Your Code Here (2A).
-	return 0, nil
+	dummyIndex := l.firstIndex() - 1 // dummyIndex是压缩点
+	// 越界直接返回0（真实的条目term不可能为0）
+	if i < dummyIndex || i > l.LastIndex() {
+		return 0, nil
+	}
+
+	// 2C: 收到包含i号日志的快照但还没落盘时，快照最后一跳的term由快照自己带着
+	if l.pendingSnapshot != nil && i == l.pendingSnapshot.Metadata.Index {
+		return l.pendingSnapshot.Metadata.Term, nil
+	}
+
+	// 内存里的条目优先（它可能覆盖了 storage 里的旧内容）。
+	if len(l.entries) > 0 && i >= l.entries[0].Index {
+		return l.entries[i-l.entries[0].Index].Term, nil // i-l.entries[0].Index把日志序号转为数组下标
+	}
+
+	// 最后才去storage取
+	return l.storage.Term(i)
 }
