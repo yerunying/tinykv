@@ -225,10 +225,16 @@ func (r *Raft) sendAppend(to uint64) bool {
 
 	// prevLogIndex / prevLogTerm：对方据此判断"接不接得上"。
 	prevLogIndex := pr.Next - 1
+
+	// 如果对方需要的日志已经被压缩掉了，只能改发快照
+	// firstIndex()-1 是 dummy 的位置，比它还小就说明内容不复存在
+	if prevLogIndex < r.RaftLog.firstIndex()-1 {
+		return r.sendSnapshot(to)
+	}
+
 	prevLogTerm, err := r.RaftLog.Term(prevLogIndex)
 	if err != nil {
-		// 2C：这条日志已经被压缩了，应该改发快照
-		return false
+		return r.sendSnapshot(to)
 	}
 
 	// 把对方缺的部分全部带上（Next之后的都是它没有的）
@@ -248,6 +254,37 @@ func (r *Raft) sendAppend(to uint64) bool {
 		Index:   prevLogIndex,
 		Entries: entries,
 		Commit:  r.RaftLog.committed,
+	})
+	return true
+}
+
+// sendSnapshot把整份快照发给落后的follower
+// 返回false表示快照暂时拿不到（比如还在异步生成），下次再试
+func (r *Raft) sendSnapshot(to uint64) bool {
+	var snapshot pb.Snapshot
+
+	if !IsEmptySnap(r.RaftLog.pendingSnapshot) {
+		// 自己手上就有一份待应用的快照，直接转发
+		snapshot = *r.RaftLog.pendingSnapshot
+	} else {
+		snap, err := r.RaftLog.storage.Snapshot()
+		if err != nil {
+			// 常见的是ErrSnapshotTemporarilyUnavailable：后台还在生成，这一轮先放弃，不要发空快照出去
+			return false
+		}
+		snapshot = snap
+	}
+
+	// 对方拿到快照后会直接跳到这个位置，所以下次从 Index+1 开始发日志
+	pr := r.Prs[to]
+	pr.Next = snapshot.Metadata.Index + 1
+
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType:  pb.MessageType_MsgSnapshot,
+		To:       to,
+		From:     r.id,
+		Term:     r.Term,
+		Snapshot: &snapshot,
 	})
 	return true
 }
@@ -732,7 +769,38 @@ func (r *Raft) handleHeartbeat(m pb.Message) {
 
 // handleSnapshot handle Snapshot RPC request
 func (r *Raft) handleSnapshot(m pb.Message) {
-	// Your Code Here (2C).
+	meta := m.Snapshot.GetMetadata()
+	if meta == nil || meta.GetIndex() <= r.RaftLog.committed {
+		// 快照比我已经提交的位置还旧，装上等于倒退，直接忽略
+		return
+	}
+
+	// 任期取较大者（快照可能来自更晚的任期）
+	r.Term = max(r.Term, meta.GetTerm())
+	r.Lead = m.From
+
+	// 日志全部作废，只留下"待应用的快照"。
+	r.RaftLog.pendingSnapshot = m.Snapshot
+	r.RaftLog.entries = nil
+	r.RaftLog.committed = meta.GetIndex()
+	r.RaftLog.stabled = meta.GetIndex()
+
+	// 成员列表以快照里的ConfState为准
+	if nodes := meta.GetConfState().GetNodes(); len(nodes) > 0 {
+		r.Prs = make(map[uint64]*Progress, len(nodes))
+		for _, id := range nodes {
+			r.Prs[id] = &Progress{}
+		}
+	}
+
+	// 告诉leader：“我已经到Index了，别再往我这儿发旧日志了”
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgAppendResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
+		Index:   meta.GetIndex(),
+	})
 }
 
 // addNode add a new node to raft group

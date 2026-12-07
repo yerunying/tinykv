@@ -264,6 +264,9 @@ func (rn *RawNode) Advance(rd Ready) {
 			l.committed = idx
 		}
 	}
+
+	// 2C：storage可能已经被压缩了，把内存里过期的条目丢掉
+	l.maybeCompact()
 }
 
 // GetProgress return the Progress of this node and its peers, if this

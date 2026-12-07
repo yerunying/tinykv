@@ -56,8 +56,20 @@ func (d *peerMsgHandler) HandleRaftReady() {
 	rd := d.RaftGroup.Ready()
 
 	// 持久化：日志与HardState先落盘
-	if _, err := d.peerStorage.SaveReadyState(&rd); err != nil {
+	applySnapResult, err := d.peerStorage.SaveReadyState(&rd)
+	if err != nil {
 		panic(err)
+	}
+
+	// 装过快照的话，region的范围/成员可能变了，缓存要跟着更新
+	// region是一段连续的key范围，是复制和调度的最小单位；每一个region都是一个独立的Raft组
+	// storeMeta是缓存，存储key和peer的对应关系：这个key由哪个region/哪个Raft组负责？
+	if applySnapResult != nil {
+		d.ctx.storeMeta.Lock()
+		d.ctx.storeMeta.regionRanges.Delete(&regionItem{region: applySnapResult.PrevRegion})
+		d.ctx.storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: applySnapResult.Region})
+		d.ctx.storeMeta.setRegion(applySnapResult.Region, d.peer)
+		d.ctx.storeMeta.Unlock()
 	}
 
 	// 把Raft消息发给其他peer
@@ -72,6 +84,14 @@ func (d *peerMsgHandler) HandleRaftReady() {
 
 // process把这一批Ready里已提交的日志真正执行到状态机
 func (d *peerMsgHandler) process(rd *raft.Ready) {
+	// 装快照会让旧日志全部作废，之前未完成的提案都不可能再生效
+	if !raft.IsEmptySnap(&rd.Snapshot) {
+		for _, p := range d.proposals {
+			p.cb.Done(ErrResp(&util.ErrStaleCommand{}))
+		}
+		d.proposals = nil
+	}
+
 	if len(rd.CommittedEntries) == 0 {
 		return
 	}
@@ -103,7 +123,13 @@ func (d *peerMsgHandler) process(rd *raft.Ready) {
 
 		// 执行命令
 		cb := d.takeProposal(entry.Index, entry.Term) // 找“该回谁”，结果记录在pending里
-		resp := d.applyCommand(&cmd, kvWB) // 执行：读直接读了，结果记录在回执上；写要先攒着，后面一次性写
+		var resp *raft_cmdpb.RaftCmdResponse
+		if cmd.AdminRequest != nil {
+			// 管理命令（日志GC的CompactLog等）
+			resp = d.applyAdminCommand(cmd.AdminRequest, kvWB)
+		} else {
+			resp = d.applyCommand(&cmd, kvWB) // 执行：读直接读了，结果记录在回执上；写要先攒着，后面一次性写
+		}
 		// pending记录“回执要送到哪里”
 		// 会出现找不到的情况：如果自己是follower，这条日志是leader提的，就只执行不回话
 		if cb != nil {
@@ -164,6 +190,34 @@ func (d *peerMsgHandler) applyCommand(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engi
 			})
 		}
 	}
+	return resp
+}
+
+// applyAdminCommand执行管理命令
+func (d *peerMsgHandler) applyAdminCommand(req *raft_cmdpb.AdminRequest, kvWB *engine_util.WriteBatch) *raft_cmdpb.RaftCmdResponse {
+	resp := newCmdResp()
+
+	switch req.CmdType {
+	case raft_cmdpb.AdminCmdType_CompactLog:
+		compactIndex := req.CompactLog.GetCompactIndex()
+		compactTerm := req.CompactLog.GetCompactTerm()
+
+		if compactIndex > d.peerStorage.applyState.TruncatedState.GetIndex() {
+			// 记录“日志被截断到哪了”，它会随本批 WriteBatch 一起落盘
+			d.peerStorage.applyState.TruncatedState = &rspb.RaftTruncatedState{
+				Index: compactIndex,
+				Term:  compactTerm,
+			}
+			// 通知raftlog-gc worker异步删掉raftdb里的旧日志
+			d.ScheduleCompactLog(compactIndex)
+		}
+
+		resp.AdminResponse = &raft_cmdpb.AdminResponse{
+			CmdType:    raft_cmdpb.AdminCmdType_CompactLog,
+			CompactLog: &raft_cmdpb.CompactLogResponse{},
+		}
+	}
+
 	return resp
 }
 

@@ -88,8 +88,26 @@ func newLog(storage Storage) *RaftLog {
 // We need to compact the log entries in some point of time like
 // storage compact stabled log entries prevent the log entries
 // grow unlimitedly in memory
+// 磁盘上的日志被GC删掉后，maybeCompact()让内存里的副本和跟着删掉
 func (l *RaftLog) maybeCompact() {
-	// Your Code Here (2C).
+	if len(l.entries) == 0 {
+		return
+	}
+	// storage被压缩后，FirstIndex会前进，内存里比它更早的条目就没用了
+	first, err := l.storage.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
+	base := l.entries[0].Index
+	if first <= base {
+		return
+	}
+	off := first - base
+	if off >= uint64(len(l.entries)) {
+		l.entries = nil
+		return
+	}
+	l.entries = l.entries[off:]
 }
 
 // allEntries return all the entries not compacted.
@@ -138,6 +156,10 @@ func (l *RaftLog) LastIndex() uint64 {
 	// 内存里有日志条目（指还未持久化到storage里的entries），则取entries的最后一个编号
 	if len(l.entries) > 0 {
 		return l.entries[len(l.entries)-1].Index
+	}
+	// 收到快照后entries被清空，此时“最后一条”就是快照的位置
+	if l.pendingSnapshot != nil {
+		return l.pendingSnapshot.Metadata.Index
 	}
 	// 内存为空，则看storage就行！
 	last, err := l.storage.LastIndex()

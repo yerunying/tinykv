@@ -339,11 +339,55 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 		return nil, err
 	}
 
-	// Hint: things need to do here including: update peer storage state like raftState and applyState, etc,
-	// and send RegionTaskApply task to region worker through ps.regionSched, also remember call ps.clearMeta
-	// and ps.clearExtraData to delete stale data
-	// Your Code Here (2C).
-	return nil, nil
+	// 标记为“正在装快照”，期间不会再去生成新快照
+	ps.snapState = snap.SnapState{StateType: snap.SnapState_Applying}
+
+	// 删掉旧的元信息和日志
+	if err := ps.clearMeta(kvWB, raftWB); err != nil {
+		return nil, err
+	}
+	// 新region范围之外的数据也一并清掉
+	ps.clearExtraData(snapData.Region)
+
+	// 让region worker把快照文件导入 kvdb
+	ch := make(chan bool, 1)
+	ps.regionSched <- &runner.RegionTaskApply{
+		RegionId: ps.region.Id,
+		Notifier: ch,
+		SnapMeta: snapshot.Metadata,
+		StartKey: ps.region.GetStartKey(),
+		EndKey:   ps.region.GetEndKey(),
+	}
+	<-ch
+
+	// 更新内存中的状态
+	prevRegion := ps.region
+
+	ps.raftState.LastIndex = snapshot.Metadata.Index
+	ps.raftState.HardState.Term = snapshot.Metadata.Term
+	ps.raftState.HardState.Commit = snapshot.Metadata.Index
+
+	ps.applyState.AppliedIndex = snapshot.Metadata.Index
+	ps.applyState.TruncatedState = &rspb.RaftTruncatedState{
+		Index: snapshot.Metadata.Index,
+		Term:  snapshot.Metadata.Term,
+	}
+
+	ps.region = snapData.Region
+	ps.snapState = snap.SnapState{StateType: snap.SnapState_Relax}
+
+	// 元信息写进批次，由SaveReadyState统一提交
+	raftWB.SetMeta(meta.RaftStateKey(ps.region.Id), ps.raftState)
+	kvWB.SetMeta(meta.ApplyStateKey(ps.region.Id), ps.applyState)
+	kvWB.SetMeta(meta.RegionStateKey(ps.region.Id), &rspb.RegionLocalState{
+		Region: ps.region,
+		State:  rspb.PeerState_Normal,
+	})
+
+	return &ApplySnapResult{
+		PrevRegion: prevRegion,
+		Region:     ps.region,
+	}, nil
 }
 
 // Save memory states to disk.
