@@ -4,15 +4,20 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Connor1996/badger"
 	"github.com/Connor1996/badger/y"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/message"
+	"github.com/pingcap-incubator/tinykv/kv/raftstore/meta"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/runner"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/snap"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
+	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
 	"github.com/pingcap-incubator/tinykv/log"
+	"github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
 	rspb "github.com/pingcap-incubator/tinykv/proto/pkg/raft_serverpb"
+	"github.com/pingcap-incubator/tinykv/raft"
 	"github.com/pingcap-incubator/tinykv/scheduler/pkg/btree"
 	"github.com/pingcap/errors"
 )
@@ -38,11 +43,148 @@ func newPeerMsgHandler(peer *peer, ctx *GlobalContext) *peerMsgHandler {
 	}
 }
 
+// raftWorker的循环->触发HandleRaftReady()
+// 层级关系：raftstore包：HandleRaftReady()里处理Ready()（此时进入raft包处理）->SaveReadyState(&rd)->Send(rd.Messages)->process(&rd)->Advance(rd)
 func (d *peerMsgHandler) HandleRaftReady() {
 	if d.stopped {
 		return
 	}
-	// Your Code Here (2B).
+	if !d.RaftGroup.HasReady() {
+		return
+	}
+
+	rd := d.RaftGroup.Ready()
+
+	// 持久化：日志与HardState先落盘
+	if _, err := d.peerStorage.SaveReadyState(&rd); err != nil {
+		panic(err)
+	}
+
+	// 把Raft消息发给其他peer
+	d.Send(d.ctx.trans, rd.Messages)
+
+	// 把已提交的日志应用到状态机（写kvdb、回复客户端）
+	d.process(&rd)
+
+	// 告诉Raft：这一批处理完了，可以推进stabled/applied
+	d.RaftGroup.Advance(rd)
+}
+
+// process把这一批Ready里已提交的日志真正执行到状态机
+func (d *peerMsgHandler) process(rd *raft.Ready) {
+	if len(rd.CommittedEntries) == 0 {
+		return
+	}
+
+	kvWB := new(engine_util.WriteBatch)
+
+	// 先不急着回包：等数据真正写进kvdb之后再说，否则Snap请求拿到的读事务会看不到本批次刚写入的数据
+	type pendingResp struct {
+		cb   *message.Callback
+		resp *raft_cmdpb.RaftCmdResponse
+	}
+	var pendings []pendingResp
+
+	for _, entry := range rd.CommittedEntries {
+		if entry.EntryType != eraftpb.EntryType_EntryNormal {
+			// 成员变更（增删节点）属于3B，先跳过（但AppliedIndex照样要前进）
+			continue
+		}
+		if len(entry.Data) == 0 {
+			// noop或已空的条目
+			continue
+		}
+
+		// 命令拆开看
+		var cmd raft_cmdpb.RaftCmdRequest
+		if err := cmd.Unmarshal(entry.Data); err != nil {
+			panic(err)
+		}
+
+		// 执行命令
+		cb := d.takeProposal(entry.Index, entry.Term) // 找“该回谁”，结果记录在pending里
+		resp := d.applyCommand(&cmd, kvWB) // 执行：读直接读了，结果记录在回执上；写要先攒着，后面一次性写
+		// pending记录“回执要送到哪里”
+		// 会出现找不到的情况：如果自己是follower，这条日志是leader提的，就只执行不回话
+		if cb != nil {
+			pendings = append(pendings, pendingResp{cb: cb, resp: resp})
+		}
+	}
+
+	// 前面for循环里批量记录完操作后，再一次性写进数据库
+	// AppliedIndex必须和本批数据写入放在同一个WriteBatch里原子提交，保证原子性
+	d.peerStorage.applyState.AppliedIndex = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+	kvWB.SetMeta(meta.ApplyStateKey(d.regionId), d.peerStorage.applyState)
+	if err := kvWB.WriteToDB(d.peerStorage.Engines.Kv); err != nil {
+		panic(err)
+	}
+
+	// 数据已落库，现在回包
+	for _, p := range pendings {
+		if len(p.resp.Responses) == 1 && p.resp.Responses[0].CmdType == raft_cmdpb.CmdType_Snap {
+			// Snap命令要用一个读事务把快照句柄交给上层
+			p.cb.Txn = d.peerStorage.Engines.Kv.NewTransaction(false)
+		}
+		p.cb.Done(p.resp)
+	}
+}
+
+// applyCommand执行一条RaftCmdRequest，返回响应
+// 关于这里的写指令的“攒批”：和RaftLog.entries的记录不一样！一个是Raft内部的账，一个是磁盘上的账
+func (d *peerMsgHandler) applyCommand(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engine_util.WriteBatch) *raft_cmdpb.RaftCmdResponse {
+	resp := newCmdResp()
+
+	for _, req := range cmd.Requests { // 为什么这里还要有个循环？因为一条日志里可以有多个请求！！！在同一个日志里是为了保证这条操作的原子性！！！
+		switch req.CmdType { // 读、写指令不同处理
+		case raft_cmdpb.CmdType_Get:
+			val, err := engine_util.GetCF(d.peerStorage.Engines.Kv, req.Get.Cf, req.Get.Key)
+			if err != nil && err != badger.ErrKeyNotFound {
+				panic(err)
+			}
+			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+				CmdType: raft_cmdpb.CmdType_Get,
+				Get:     &raft_cmdpb.GetResponse{Value: val},
+			})
+		case raft_cmdpb.CmdType_Put:
+			kvWB.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value) // 只是记下“要改这里”
+			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+				CmdType: raft_cmdpb.CmdType_Put,
+				Put:     &raft_cmdpb.PutResponse{},
+			})
+		case raft_cmdpb.CmdType_Delete:
+			kvWB.DeleteCF(req.Delete.Cf, req.Delete.Key) // 只是记下“要改这里”
+			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+				CmdType: raft_cmdpb.CmdType_Delete,
+				Delete:  &raft_cmdpb.DeleteResponse{},
+			})
+		case raft_cmdpb.CmdType_Snap:
+			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
+				CmdType: raft_cmdpb.CmdType_Snap,
+				Snap:    &raft_cmdpb.SnapResponse{Region: d.Region()},
+			})
+		}
+	}
+	return resp
+}
+
+// takeProposal取出index/term对应的回调；顺手把已被覆盖的过期提案回掉
+func (d *peerMsgHandler) takeProposal(index, term uint64) *message.Callback {
+	for len(d.proposals) > 0 {
+		p := d.proposals[0]
+		if p.index > index {
+			// 还没轮到它，它之后的命令队列也肯定没轮到
+			return nil
+		}
+		d.proposals = d.proposals[1:]
+		// 完全匹配：交出回调
+		if p.index == index && p.term == term {
+			return p.cb
+		}
+		// index更小（日志被新leader覆盖）或term不符 → 这条提案作废
+		// 遇到这种情况怎么办？客户端会立刻重试！这是可重试错误
+		p.cb.Done(ErrResp(&util.ErrStaleCommand{}))
+	}
+	return nil
 }
 
 func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
@@ -107,13 +249,34 @@ func (d *peerMsgHandler) preProposeRaftCommand(req *raft_cmdpb.RaftCmdRequest) e
 	return err
 }
 
+// 接收客户端请求，把请求塞进Raft管道（ 但此时不执行任何读写）
 func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *message.Callback) {
 	err := d.preProposeRaftCommand(msg)
 	if err != nil {
 		cb.Done(ErrResp(err))
 		return
 	}
-	// Your Code Here (2B).
+
+	// 序列化成一个字节串，它会成为Raft日志条目的Data
+	data, err := msg.Marshal()
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+
+	// 交给Raft：追加日志 + 广播复制
+	if err := d.RaftGroup.Propose(data); err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+
+	// 记下“这次提案落在哪个index”“哪个 term”“该回谁”
+	// 等这条日志被apply时，再靠index找回cb并回复
+	d.proposals = append(d.proposals, &proposal{
+		index: d.RaftGroup.Raft.RaftLog.LastIndex(),
+		term:  d.Term(),
+		cb:    cb,
+	})
 }
 
 func (d *peerMsgHandler) onTick() {

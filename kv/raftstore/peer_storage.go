@@ -306,8 +306,28 @@ func ClearMeta(engines *engine_util.Engines, kvWB, raftWB *engine_util.WriteBatc
 
 // Append the given entries to the raft log and update ps.raftState also delete log entries that will
 // never be committed
+// “leader接收客户端消息append”和“follower接收leader消息append”都是这个函数！
 func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.WriteBatch) error {
-	// Your Code Here (2B).
+	if len(entries) == 0 { // 没东西可append
+		return nil
+	}
+
+	firstIndex := entries[0].Index
+	lastIndex := entries[len(entries)-1].Index
+
+	// 新日志和已落盘的日志有重叠，说明这一段被覆盖了，要delete
+	if firstIndex <= ps.raftState.LastIndex {
+		for i := firstIndex; i <= ps.raftState.LastIndex; i++ {
+			raftWB.DeleteMeta(meta.RaftLogKey(ps.region.GetId(), i))
+		}
+	}
+
+	// 逐条写入raftdb
+	for i := range entries {
+		raftWB.SetMeta(meta.RaftLogKey(ps.region.GetId(), entries[i].Index), &entries[i])
+	}
+
+	ps.raftState.LastIndex = lastIndex
 	return nil
 }
 
@@ -328,10 +348,42 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 
 // Save memory states to disk.
 // Do not modify ready in this function, this is a requirement to advance the ready object properly later.
+// 和Ready区别：Ready只是打包待办清单，SaveReadyState是真的写磁盘
 func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, error) {
-	// Hint: you may call `Append()` and `ApplySnapshot()` in this function
-	// Your Code Here (2B/2C).
-	return nil, nil
+	// 两个WriteBatch，一个写业务数据（指令执行的后果），一个写Raft日志和RaftLocalState（原样保存这条指令）
+	// 不过这个函数里主要管raftWB，kvWB在process()里写
+	kvWB := new(engine_util.WriteBatch)
+	raftWB := new(engine_util.WriteBatch)
+
+	var applySnapResult *ApplySnapResult
+	var err error
+
+	if !raft.IsEmptySnap(&ready.Snapshot) {
+		// 2C：装快照会同时改写kvdb和raftdb
+		applySnapResult, err = ps.ApplySnapshot(&ready.Snapshot, kvWB, raftWB)
+		if err != nil {
+			return nil, err
+		}
+	} else if err := ps.Append(ready.Entries, raftWB); err != nil {
+		return nil, err
+	}
+
+	// HardState必须和日志在同一个raft批次里提交
+	if !raft.IsEmptyHardState(ready.HardState) {
+		hs := ready.HardState
+		ps.raftState.HardState = &hs
+	}
+	// Append可能改过LastIndex，这里一并持久化
+	raftWB.SetMeta(meta.RaftStateKey(ps.region.GetId()), ps.raftState)
+
+	// 两个引擎各自提交
+	if err := kvWB.WriteToDB(ps.Engines.Kv); err != nil {
+		return nil, err
+	}
+	if err := raftWB.WriteToDB(ps.Engines.Raft); err != nil {
+		return nil, err
+	}
+	return applySnapResult, nil
 }
 
 func (ps *PeerStorage) ClearData() {

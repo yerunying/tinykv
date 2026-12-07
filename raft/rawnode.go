@@ -176,7 +176,7 @@ func (rn *RawNode) Ready() Ready {
 
 	rd := Ready{
 		Entries:          r.RaftLog.unstableEntries(), // 还没落盘的日志
-		CommittedEntries: r.RaftLog.nextEnts(),        // 已提交但还没 apply 的
+		CommittedEntries: r.RaftLog.nextEnts(),        // 已提交但还没apply的
 		Messages:         r.msgs,                      // 待发送的消息
 	}
 
