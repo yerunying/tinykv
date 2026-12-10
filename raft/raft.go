@@ -223,7 +223,7 @@ func newRaft(c *Config) *Raft {
 func (r *Raft) sendAppend(to uint64) bool {
 	pr := r.Prs[to]
 
-	// prevLogIndex / prevLogTerm：对方据此判断"接不接得上"。
+	// prevLogIndex / prevLogTerm：对方据此判断“接不接得上”
 	prevLogIndex := pr.Next - 1
 
 	// 如果对方需要的日志已经被压缩掉了，只能改发快照
@@ -351,6 +351,8 @@ func (r *Raft) reset(term uint64) {
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
 	r.votes = make(map[uint64]bool)
+	// 换任期/换角色了，还没完成的领导权转移自然作废
+	r.leadTransferee = None
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -376,6 +378,7 @@ func (r *Raft) becomeCandidate() {
 func (r *Raft) becomeLeader() {
 	r.Lead = r.id
 	r.State = StateLeader
+	r.leadTransferee = None
 
 	// noop: no operation，空操作
 	// 新leader当选后一定要先发一条noop，因为它必须等“自己任期内有条日志被提交”时才能继续提交日志
@@ -428,7 +431,18 @@ func (r *Raft) Step(m pb.Message) error {
 		if r.State != StateLeader {
 			return ErrProposalDropped
 		}
-		r.handlePropose(m)
+		return r.handlePropose(m)
+	case pb.MessageType_MsgTransferLeader: // 3A：领导权转移（m.From = 目标节点）
+		if r.Lead == None {
+			return nil
+		}
+		if r.Lead != r.id {
+			// 我不是leader，把请求转给leader（From保持为转移目标）
+			m.To = r.Lead
+			r.msgs = append(r.msgs, m)
+			return nil
+		}
+		r.handleTransferLeader(m.From)
 		return nil
 	}
 
@@ -453,6 +467,10 @@ func (r *Raft) Step(m pb.Message) error {
 // campaign开始一轮选举，此处仅完成“号召其他节点投票”的动作
 func (r *Raft) campaign() {
 	if r.State == StateLeader { // 防止异常情况：leader收到MsgHup，自己把自己推翻
+		return
+	}
+	// 自己已经不在成员列表里（被conf change删掉了）就没资格竞选
+	if !r.promotable() {
 		return
 	}
 	r.becomeCandidate()
@@ -497,7 +515,18 @@ func (r *Raft) stepFollower(m pb.Message) {
 		r.handleSnapshot(m)
 	case pb.MessageType_MsgRequestVote:
 		r.handleRequestVote(m)
+	case pb.MessageType_MsgTimeoutNow:
+		// 3A：leader认为我够格了，让我立刻接手
+		// 不等选举超时，马上发起一轮选举（campaign内部会检查自己是否还是成员）
+		r.electionElapsed = 0
+		r.campaign()
 	}
+}
+
+// promotable判断自己是否还在Raft组里
+func (r *Raft) promotable() bool {
+	// 删除节点时，所有节点（包括被删的那个）都把被删id从Prs中移除
+	return r.Prs[r.id] != nil
 }
 
 // stepCandidate处理candidate收到的网络消息
@@ -590,9 +619,13 @@ func (r *Raft) handleRequestVoteResponse(m pb.Message) {
 }
 
 // handlePropose把客户端请求追加到leader的日志并广播
-func (r *Raft) handlePropose(m pb.Message) {
+func (r *Raft) handlePropose(m pb.Message) error {
 	if len(m.Entries) == 0 {
-		return
+		return nil
+	}
+	// 正在做领导权转移：先暂停接受新提案
+	if r.leadTransferee != None {
+		return ErrProposalDropped
 	}
 	li := r.RaftLog.LastIndex()
 	for i, e := range m.Entries {
@@ -608,6 +641,44 @@ func (r *Raft) handlePropose(m pb.Message) {
 	r.maybeCommit()
 
 	r.bcastAppend()
+	return nil
+}
+
+// handleTransferLeader处理“把领导权让给transferee”（只在leader上调用）
+func (r *Raft) handleTransferLeader(transferee uint64) {
+	// 转给自己 = 取消当前正在进行的转移
+	if transferee == r.id {
+		r.leadTransferee = None
+		return
+	}
+
+	// 目标根本不在成员表里，忽略
+	pr, ok := r.Prs[transferee]
+	if !ok {
+		return
+	}
+
+	// 同一个目标重复请求，先看看它追上没有
+	if pr.Match == r.RaftLog.LastIndex() {
+		// 已追平：让它立刻发起选举
+		r.leadTransferee = transferee
+		r.sendTimeoutNow(transferee)
+		return
+	}
+
+	// 落后：记下目标（暂停接受新提案），并帮它补日志
+	r.leadTransferee = transferee
+	r.sendAppend(transferee)
+}
+
+// sendTimeoutNow通知目标节点立即发起选举
+func (r *Raft) sendTimeoutNow(to uint64) {
+	r.msgs = append(r.msgs, pb.Message{
+		MsgType: pb.MessageType_MsgTimeoutNow,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+	})
 }
 
 // handleAppendResponse更新某个 follower的复制进度
@@ -630,6 +701,11 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 		pr.Match = m.Index
 	}
 	pr.Next = pr.Match + 1
+
+	// 3A：正在等这个目标追平领导权转移 → 它追上了，立刻让它发起选举
+	if r.leadTransferee == m.From && pr.Match == r.RaftLog.LastIndex() {
+		r.sendTimeoutNow(m.From)
+	}
 
 	// 多了一个ACK的节点，去看看这条日志有没有被多数派ACK
 	// 提交位置一旦前进，必须立刻把新的 commit index 广播出去，
@@ -805,10 +881,33 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 
 // addNode add a new node to raft group
 func (r *Raft) addNode(id uint64) {
-	// Your Code Here (3A).
+	// 必须幂等：同一个节点可能被重复添加
+	if _, ok := r.Prs[id]; ok {
+		return
+	}
+	// next先记末尾加1，乐观假设它追平了；之后靠reject慢慢找回真实位置
+	r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1}
 }
 
 // removeNode remove a node from raft group
 func (r *Raft) removeNode(id uint64) {
-	// Your Code Here (3A).
+	if _, ok := r.Prs[id]; !ok {
+		return
+	}
+	delete(r.Prs, id)
+
+	// 集群空了，没什么可提交的
+	if len(r.Prs) == 0 {
+		return
+	}
+
+	// 多数派变小了：之前凑不够票的日志，现在可能就够了
+	if r.maybeCommit() {
+		r.bcastAppend()
+	}
+
+	// 正要转移领导权的目标被删掉了，转移作废
+	if r.State == StateLeader && r.leadTransferee == id {
+		r.leadTransferee = None
+	}
 }
