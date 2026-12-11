@@ -1,6 +1,7 @@
 package raftstore
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 
@@ -105,9 +106,31 @@ func (d *peerMsgHandler) process(rd *raft.Ready) {
 	}
 	var pendings []pendingResp
 
+	// 本批里是否把我自己删掉了（要等数据提交之后再真正销毁）
+	var selfRemoved bool
+
+	// 本批里CompactLog推进到哪了（要等TruncatedState落盘之后再删日志）
+	var gcCompactIndex uint64
+
 	for _, entry := range rd.CommittedEntries {
+		// 3B：成员变更条目，Data里是ConfChange而不是RaftCmdRequest
+		if entry.EntryType == eraftpb.EntryType_EntryConfChange {
+			var cc eraftpb.ConfChange
+			if err := cc.Unmarshal(entry.Data); err != nil {
+				panic(err)
+			}
+			cb := d.takeProposal(entry.Index, entry.Term) // 该把结果回给谁
+			resp, removeSelf := d.applyConfChange(&cc, kvWB) // 执行增删节点
+			if removeSelf {
+				selfRemoved = true
+			}
+			if cb != nil { // 不当场回复，要等数据真正落盘才回
+				pendings = append(pendings, pendingResp{cb: cb, resp: resp})
+			}
+			continue
+		}
+
 		if entry.EntryType != eraftpb.EntryType_EntryNormal {
-			// 成员变更（增删节点）属于3B，先跳过（但AppliedIndex照样要前进）
 			continue
 		}
 		if len(entry.Data) == 0 {
@@ -126,7 +149,20 @@ func (d *peerMsgHandler) process(rd *raft.Ready) {
 		var resp *raft_cmdpb.RaftCmdResponse
 		if cmd.AdminRequest != nil {
 			// 管理命令（日志GC的CompactLog等）
-			resp = d.applyAdminCommand(cmd.AdminRequest, kvWB)
+			var gcIndex uint64
+			resp, gcIndex = d.applyAdminCommand(cmd.AdminRequest, kvWB)
+			if gcIndex > gcCompactIndex { // 取推进的最大值
+				gcCompactIndex = gcIndex
+			}
+		} else if isSnapRequest(&cmd) && cmd.GetHeader().GetRegionEpoch() != nil &&
+			util.CheckRegionEpoch(&cmd, d.Region(), true) != nil {
+			// epoch是region元信息的一部分，记录“这个region的元信息被改过几次”
+			// 只对只读的Snap做apply时的epoch复核：apply时region可能已经分裂，
+			// Snap会返回一个不含该key的region，客户端Seek会崩
+			// 再判断带不带epoch
+			// 最后用epoch确认“region真的被改了”
+			resp = ErrResp(util.CheckRegionEpoch(&cmd, d.Region(), true))
+			// 读取不了，给客户端回复EpochNotMatch，在业务层上拒绝
 		} else {
 			resp = d.applyCommand(&cmd, kvWB) // 执行：读直接读了，结果记录在回执上；写要先攒着，后面一次性写
 		}
@@ -145,6 +181,11 @@ func (d *peerMsgHandler) process(rd *raft.Ready) {
 		panic(err)
 	}
 
+	// TruncatedState已经落盘，现在才可以真正去删raftdb里的旧日志
+	if gcCompactIndex > 0 {
+		d.ScheduleCompactLog(gcCompactIndex)
+	}
+
 	// 数据已落库，现在回包
 	for _, p := range pendings {
 		if len(p.resp.Responses) == 1 && p.resp.Responses[0].CmdType == raft_cmdpb.CmdType_Snap {
@@ -152,6 +193,11 @@ func (d *peerMsgHandler) process(rd *raft.Ready) {
 			p.cb.Txn = d.peerStorage.Engines.Kv.NewTransaction(false)
 		}
 		p.cb.Done(p.resp)
+	}
+
+	// 自己被删掉了：数据已经落库，现在可以真正销毁这个peer
+	if selfRemoved {
+		d.destroyPeer()
 	}
 }
 
@@ -173,12 +219,19 @@ func (d *peerMsgHandler) applyCommand(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engi
 			})
 		case raft_cmdpb.CmdType_Put:
 			kvWB.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value) // 只是记下“要改这里”
+			// 3B：累积本region的增量大小，供split checker判断是否需要重新扫描
+			// split checker：负责判断“这个region是不是1太大了，该分裂了”，并算出从哪里切
+			// 只有增量大到一定程度才扫描，因为开销太大
+			d.SizeDiffHint += uint64(len(req.Put.Key) + len(req.Put.Value))
 			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
 				CmdType: raft_cmdpb.CmdType_Put,
 				Put:     &raft_cmdpb.PutResponse{},
 			})
 		case raft_cmdpb.CmdType_Delete:
 			kvWB.DeleteCF(req.Delete.Cf, req.Delete.Key) // 只是记下“要改这里”
+			// SizeDiffHint是“自上次扫描后，这块数据被改动了多少”的廉价估计
+			// 但是被删去的数据无从得知value多大，只能累加key作为下界
+			d.SizeDiffHint += uint64(len(req.Delete.Key))
 			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
 				CmdType: raft_cmdpb.CmdType_Delete,
 				Delete:  &raft_cmdpb.DeleteResponse{},
@@ -186,7 +239,8 @@ func (d *peerMsgHandler) applyCommand(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engi
 		case raft_cmdpb.CmdType_Snap:
 			resp.Responses = append(resp.Responses, &raft_cmdpb.Response{
 				CmdType: raft_cmdpb.CmdType_Snap,
-				Snap:    &raft_cmdpb.SnapResponse{Region: d.Region()},
+				// 快照必须照region的拷贝副本，因为d.Region本身会变来变去，而快照只看那一瞬间
+				Snap: &raft_cmdpb.SnapResponse{Region: cloneRegion(d.Region())},
 			})
 		}
 	}
@@ -194,8 +248,10 @@ func (d *peerMsgHandler) applyCommand(cmd *raft_cmdpb.RaftCmdRequest, kvWB *engi
 }
 
 // applyAdminCommand执行管理命令
-func (d *peerMsgHandler) applyAdminCommand(req *raft_cmdpb.AdminRequest, kvWB *engine_util.WriteBatch) *raft_cmdpb.RaftCmdResponse {
+// 返回：响应；以及“需要在提交后触发日志GC的截断点”（0表示不需要）
+func (d *peerMsgHandler) applyAdminCommand(req *raft_cmdpb.AdminRequest, kvWB *engine_util.WriteBatch) (*raft_cmdpb.RaftCmdResponse, uint64) {
 	resp := newCmdResp()
+	var gcCompactIndex uint64
 
 	switch req.CmdType {
 	case raft_cmdpb.AdminCmdType_CompactLog:
@@ -203,22 +259,175 @@ func (d *peerMsgHandler) applyAdminCommand(req *raft_cmdpb.AdminRequest, kvWB *e
 		compactTerm := req.CompactLog.GetCompactTerm()
 
 		if compactIndex > d.peerStorage.applyState.TruncatedState.GetIndex() {
-			// 记录“日志被截断到哪了”，它会随本批 WriteBatch 一起落盘
+			// 记录“日志被截断到哪了”，它会随本批WriteBatch一起落盘
 			d.peerStorage.applyState.TruncatedState = &rspb.RaftTruncatedState{
 				Index: compactIndex,
 				Term:  compactTerm,
 			}
-			// 通知raftlog-gc worker异步删掉raftdb里的旧日志
-			d.ScheduleCompactLog(compactIndex)
+			gcCompactIndex = compactIndex
 		}
 
 		resp.AdminResponse = &raft_cmdpb.AdminResponse{
 			CmdType:    raft_cmdpb.AdminCmdType_CompactLog,
 			CompactLog: &raft_cmdpb.CompactLogResponse{},
 		}
+	case raft_cmdpb.AdminCmdType_Split:
+		// 分裂要同时改老region、建新 region
+		return d.applySplit(req.Split, kvWB), 0
 	}
 
+	return resp, gcCompactIndex
+}
+
+// applySplit把一个region一分为二：
+// 老region保留[start, splitKey)，新region拿[splitKey, end)
+func (d *peerMsgHandler) applySplit(req *raft_cmdpb.SplitRequest, kvWB *engine_util.WriteBatch) *raft_cmdpb.RaftCmdResponse {
+	region := d.Region()
+	splitKey := req.GetSplitKey()
+
+	resp := newCmdResp()
+	resp.AdminResponse = &raft_cmdpb.AdminResponse{
+		CmdType: raft_cmdpb.AdminCmdType_Split,
+		Split:   &raft_cmdpb.SplitResponse{},
+	}
+
+	// 校验：splitKey必须落在region内部（注意endKey为空表示“无穷大”）
+	if len(splitKey) == 0 ||
+		bytes.Compare(splitKey, region.GetStartKey()) <= 0 ||
+		engine_util.ExceedEndKey(splitKey, region.GetEndKey()) {
+		BindRespError(resp, &util.ErrKeyNotInRegion{Key: splitKey, Region: region})
+		return resp
+	}
+	if len(req.GetNewPeerIds()) != len(region.GetPeers()) {
+		// 因为要把req中的新peer ids分配给老peer对应的store，所以要求两个列表长度相等
+		BindRespError(resp, errors.New("split: peer ids count mismatch"))
+		return resp
+	}
+
+	// 构造新region（此时还不能动老region，后面要读它的字段）
+	newRegion := &metapb.Region{
+		Id:       req.GetNewRegionId(),
+		StartKey: splitKey,
+		EndKey:   region.GetEndKey(),
+		RegionEpoch: &metapb.RegionEpoch{
+			ConfVer: region.GetRegionEpoch().GetConfVer(),
+			Version: region.GetRegionEpoch().GetVersion() + 1,
+		},
+	}
+	// NewPeerIds与region.Peers是同一顺序，按索引分配给相同的store
+	for i, p := range region.GetPeers() {
+		newRegion.Peers = append(newRegion.Peers, &metapb.Peer{
+			Id:      req.GetNewPeerIds()[i],
+			StoreId: p.GetStoreId(),
+		})
+	}
+
+	// 老region缩短，version++
+	region.EndKey = splitKey
+	region.RegionEpoch.Version++
+
+	// 两份RegionLocalState都写进本批（和AppliedIndex一起原子提交）
+	kvWB.SetMeta(meta.RegionStateKey(region.GetId()), &rspb.RegionLocalState{
+		Region: region,
+		State:  rspb.PeerState_Normal,
+	})
+	kvWB.SetMeta(meta.RegionStateKey(newRegion.GetId()), &rspb.RegionLocalState{
+		Region: newRegion,
+		State:  rspb.PeerState_Normal,
+	})
+
+	// 在本store上创建新region的peer
+	newPeer, err := createPeer(d.storeID(), d.ctx.cfg, d.ctx.regionTaskSender, d.ctx.engine, newRegion)
+	if err != nil {
+		panic(err)
+	}
+
+	// 更新本store的region缓存
+	d.ctx.storeMeta.Lock()
+	d.ctx.storeMeta.regions[newRegion.GetId()] = newRegion
+	d.ctx.storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: newRegion})
+	d.ctx.storeMeta.setRegion(region, d.peer)
+	d.ctx.storeMeta.Unlock()
+
+	// 注册并启动新peer，否则它不接收任何消息
+	d.ctx.router.register(newPeer)
+	d.ctx.router.send(newRegion.GetId(), message.Msg{
+		RegionID: newRegion.GetId(),
+		Type:     message.MsgTypeStart,
+	})
+
+	// 同样要给副本：这两个对象之后还会被继续修改
+	resp.AdminResponse.Split.Regions = []*metapb.Region{cloneRegion(region), cloneRegion(newRegion)}
 	return resp
+}
+
+// cloneRegion深拷贝一份region，避免把内部可变对象直接交给外部
+func cloneRegion(region *metapb.Region) *metapb.Region {
+	c := new(metapb.Region)
+	if err := util.CloneMsg(region, c); err != nil {
+		panic(err)
+	}
+	return c
+}
+
+// applyConfChange把一条成员变更日志应用到本节点
+// 返回：给客户端的响应；以及“是不是把我自己删掉了”（交给process在提交后处理）
+func (d *peerMsgHandler) applyConfChange(cc *eraftpb.ConfChange, kvWB *engine_util.WriteBatch) (*raft_cmdpb.RaftCmdResponse, bool) {
+	// Context里带着完整的Peer（含StoreId），ConfChange本身只有node_id
+	peer := new(metapb.Peer)
+	if len(cc.Context) > 0 {
+		if err := peer.Unmarshal(cc.Context); err != nil {
+			panic(err)
+		}
+	}
+
+	region := d.Region()
+
+	// 改本地的Region元信息。注意幂等：同一条conf change可能被重复下发
+	switch cc.ChangeType {
+	case eraftpb.ConfChangeType_AddNode:
+		if util.FindPeer(region, peer.GetStoreId()) == nil {
+			region.Peers = append(region.Peers, peer)
+			region.RegionEpoch.ConfVer++
+		}
+		// 发消息时要靠peerCache把peer id映射到 store id
+		// 新peer必须登记进去，否则消息会被发到旧地址或者发不出去
+		d.insertPeerCache(peer)
+	case eraftpb.ConfChangeType_RemoveNode:
+		if util.FindPeer(region, peer.GetStoreId()) != nil {
+			util.RemovePeer(region, peer.GetStoreId())
+			region.RegionEpoch.ConfVer++
+		}
+		d.removePeerCache(peer.GetId())
+	}
+
+	// storeID唯一标识一台机器（一个节点）
+	// 和peer区分：peer只是“某个特定的Raft组”“在这个store上的”那一份
+	removeSelf := cc.ChangeType == eraftpb.ConfChangeType_RemoveNode &&
+		peer.GetStoreId() == d.storeID() // 判断被删的是不是自己
+
+	// 写磁盘（如果删的是自己，稍后Destroy会写Tombstone）
+	if !removeSelf {
+		kvWB.SetMeta(meta.RegionStateKey(d.regionId), &rspb.RegionLocalState{
+			Region: region,
+			State:  rspb.PeerState_Normal,
+		})
+	}
+
+	// 更新缓存+peer自己持有的region
+	d.ctx.storeMeta.Lock()
+	d.ctx.storeMeta.setRegion(region, d.peer)
+	d.ctx.storeMeta.Unlock()
+
+	// 通知Raft：成员表变了（3A的addNode/removeNode）
+	d.RaftGroup.ApplyConfChange(*cc)
+
+	resp := newCmdResp()
+	resp.AdminResponse = &raft_cmdpb.AdminResponse{
+		CmdType:    raft_cmdpb.AdminCmdType_ChangePeer,
+		ChangePeer: &raft_cmdpb.ChangePeerResponse{Region: cloneRegion(region)},
+	}
+	return resp, removeSelf
 }
 
 // takeProposal取出index/term对应的回调；顺手把已被覆盖的过期提案回掉
@@ -300,14 +509,94 @@ func (d *peerMsgHandler) preProposeRaftCommand(req *raft_cmdpb.RaftCmdRequest) e
 		}
 		return errEpochNotMatching
 	}
+
+	// 这里按key再校验一次，不匹配就回ErrKeyNotInRegion让它去刷新region信息
+	if err := checkRequestKeys(req, d.Region()); err != nil {
+		return err
+	}
 	return err
 }
 
-// 接收客户端请求，把请求塞进Raft管道（ 但此时不执行任何读写）
+// isSnapRequest判断这条命令是不是只读的快照读
+func isSnapRequest(cmd *raft_cmdpb.RaftCmdRequest) bool {
+	for _, r := range cmd.GetRequests() {
+		if r.GetCmdType() == raft_cmdpb.CmdType_Snap {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRequestKeys校验请求里的key是否都落在本region的[start, end)内
+func checkRequestKeys(req *raft_cmdpb.RaftCmdRequest, region *metapb.Region) error {
+	for _, r := range req.GetRequests() {
+		var key []byte
+		switch r.GetCmdType() {
+		case raft_cmdpb.CmdType_Get:
+			key = r.GetGet().GetKey()
+		case raft_cmdpb.CmdType_Put:
+			key = r.GetPut().GetKey()
+		case raft_cmdpb.CmdType_Delete:
+			key = r.GetDelete().GetKey()
+		case raft_cmdpb.CmdType_Snap:
+			continue // 快照读没有具体key
+		}
+		if err := util.CheckKeyInRegion(key, region); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 接收客户端请求，把请求塞进Raft管道（但此时不执行任何读写）
+// 不是只有leader才会调用这个函数；它只是“在收到请求的节点上处理”
+// 是不是leader由preProposeRaftCommand检查；如果发错了客户端会收到err并重试
 func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *message.Callback) {
-	err := d.preProposeRaftCommand(msg)
+	err := d.preProposeRaftCommand(msg) // 检查是否是leader节点
 	if err != nil {
 		cb.Done(ErrResp(err))
+		return
+	}
+
+	// 3B：TransferLeader不需要复制给其他节点，只是在当前leader上触发一个动作，所以不走Propose
+	if msg.AdminRequest != nil && msg.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_TransferLeader {
+		// 在当前leader上触发Raft里写好的换leader逻辑
+		d.RaftGroup.TransferLeader(msg.AdminRequest.TransferLeader.GetPeer().GetId())
+
+		// 回复AdminRequest
+		resp := newCmdResp()
+		resp.AdminResponse = &raft_cmdpb.AdminResponse{
+			CmdType:        raft_cmdpb.AdminCmdType_TransferLeader,
+			TransferLeader: &raft_cmdpb.TransferLeaderResponse{},
+		}
+		cb.Done(resp)
+		return
+	}
+
+	// 3B：ChangePeer要产生一条EntryConfChange日志，所以走 ProposeConfChange。
+	if msg.AdminRequest != nil && msg.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_ChangePeer {
+		changePeer := msg.AdminRequest.ChangePeer
+
+		peerData, err := changePeer.GetPeer().Marshal()
+		if err != nil {
+			cb.Done(ErrResp(err))
+			return
+		}
+		cc := eraftpb.ConfChange{
+			ChangeType: changePeer.GetChangeType(),
+			NodeId:     changePeer.GetPeer().GetId(),
+			Context:    peerData,
+		}
+
+		if err := d.RaftGroup.ProposeConfChange(cc); err != nil {
+			cb.Done(ErrResp(err))
+			return
+		}
+		d.proposals = append(d.proposals, &proposal{
+			index: d.RaftGroup.Raft.RaftLog.LastIndex(),
+			term:  d.Term(),
+			cb:    cb,
+		})
 		return
 	}
 

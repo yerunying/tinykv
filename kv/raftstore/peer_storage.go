@@ -346,17 +346,21 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	if err := ps.clearMeta(kvWB, raftWB); err != nil {
 		return nil, err
 	}
-	// 新region范围之外的数据也一并清掉
-	ps.clearExtraData(snapData.Region)
+
+	// 注意：这里刻意不调用clearExtraData，
+	// 它的语义是“删掉旧范围里、新范围不覆盖的那部分”，但在多region的场景下，
+	// 那部分key往往属于同一个store上的兄弟region
+	// 让region worker只清理快照真正覆盖的范围即可
 
 	// 让region worker把快照文件导入 kvdb
+	// 用“快照自己的范围”而不是本地旧region的范围：本地可能还停留在分裂前的大范围
 	ch := make(chan bool, 1)
 	ps.regionSched <- &runner.RegionTaskApply{
 		RegionId: ps.region.Id,
 		Notifier: ch,
 		SnapMeta: snapshot.Metadata,
-		StartKey: ps.region.GetStartKey(),
-		EndKey:   ps.region.GetEndKey(),
+		StartKey: snapData.Region.GetStartKey(),
+		EndKey:   snapData.Region.GetEndKey(),
 	}
 	<-ch
 
@@ -408,7 +412,10 @@ func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, erro
 		if err != nil {
 			return nil, err
 		}
-	} else if err := ps.Append(ready.Entries, raftWB); err != nil {
+	}
+	// 装上快照之后，leader往往紧接着把“快照之后的日志”补发过来
+	// 开始处理Append的新日志
+	if err := ps.Append(ready.Entries, raftWB); err != nil {
 		return nil, err
 	}
 
