@@ -277,10 +277,93 @@ func (c *RaftCluster) handleStoreHeartbeat(stats *schedulerpb.StoreStats) error 
 }
 
 // processRegionHeartbeat updates the region information.
+// 把某个region刚刚报告的一手情况合并进Scheduler内存里的集群视图，并修正受影响的store统计
 func (c *RaftCluster) processRegionHeartbeat(region *core.RegionInfo) error {
-	// Your Code Here (3C).
+	// 调用粒度：每个region的每次心跳调用一次
+	// 同一时刻只处理一个心跳：不同region的更新会互相影响（范围重叠、store统计）
+	c.Lock()
+	defer c.Unlock()
+
+	// 基准是：自己这个Scheduler进程内存里的那份视图
+	// 在Scheduler当前的记忆里，找出会被这次心跳影响到的region
+	// 同regionID的，说明是同一个region的消息：普通更新、成员变更、leader变化
+	// 不同regionID但范围重叠的：分裂产生的新region
+	var overlaps []*core.RegionInfo
+	if origin := c.core.GetRegion(region.GetID()); origin != nil { // 去视图里查找对应ID的region
+		overlaps = append(overlaps, origin) // 存储记录里的旧版本
+	} else { // 没有这个ID？
+		overlaps = c.core.GetOverlaps(region) // 从“我的起点附近”开始往右扫描，寻找第一个“起点落在我[start, end)的region”
+	}
+
+	// 过期校验：网络分区时，可能有一批被隔离的节点还在发旧信息
+	// 只要本地任何一个重叠region的epoch比它新，这个心跳就不可信
+	for _, item := range overlaps {
+		if item.GetRegionEpoch().GetVersion() > region.GetRegionEpoch().GetVersion() ||
+			item.GetRegionEpoch().GetConfVer() > region.GetRegionEpoch().GetConfVer() {
+			return errors.Errorf("region %d is stale: heartbeat epoch %v, local epoch %v",
+				region.GetID(), region.GetRegionEpoch(), item.GetRegionEpoch())
+		}
+	}
+
+	// 记录“这个region是活跃的”
+	// 调度器启动初期需要先收集到足够多的region心跳，才敢开始调度，否则基于残缺的视图做决策会乱搬
+	// 放在过期校验之后，保证只有可信的心跳才作数
+	c.prepareChecker.collect(region)
+
+	// 心跳没带来新信息就跳过，省一次写入
+	if origin := c.core.GetRegion(region.GetID()); origin != nil && !isRegionChanged(origin, region) {
+		return nil
+	}
+
+	// 更新region树
+	// PutRegion内部会把同ID的旧版本和范围重叠的region一并清掉再插入新版本
+	c.core.PutRegion(region)
+
+	// 重算相关store的统计：leader数、region数、pending peer数、数据量
+	for _, item := range overlaps { // 对于每一个失效的region
+		for storeID := range item.GetStoreIds() { // 里面的每一个store
+			c.updateStoreStatusLocked(storeID) // 更新相关信息
+		}
+	}
+	for storeID := range region.GetStoreIds() { // 对于每一个新region所在的store
+		c.updateStoreStatusLocked(storeID) // 更新相关信息
+	}
+	if leader := region.GetLeader(); leader != nil { // leader所在的store
+		c.updateStoreStatusLocked(leader.GetStoreId()) // 更新相关信息
+	}
 
 	return nil
+}
+
+// isRegionChanged判断这次心跳是否带来了需要更新的变化
+// 判松一点没关系：多余的更新只多花一次写入，不影响正确性
+func isRegionChanged(origin, new *core.RegionInfo) bool {
+	// epoch前进
+	if origin.GetRegionEpoch().GetVersion() != new.GetRegionEpoch().GetVersion() ||
+		origin.GetRegionEpoch().GetConfVer() != new.GetRegionEpoch().GetConfVer() {
+		return true
+	}
+	// leader变了
+	if regionLeaderID(origin) != regionLeaderID(new) {
+		return true
+	}
+	// 成员/pending peer变了
+	if len(origin.GetPeers()) != len(new.GetPeers()) ||
+		len(origin.GetPendingPeers()) != len(new.GetPendingPeers()) {
+		return true
+	}
+	// 数据量变了
+	if origin.GetApproximateSize() != new.GetApproximateSize() {
+		return true
+	}
+	return false
+}
+
+func regionLeaderID(region *core.RegionInfo) uint64 {
+	if leader := region.GetLeader(); leader != nil {
+		return leader.GetId()
+	}
+	return 0
 }
 
 func (c *RaftCluster) updateStoreStatusLocked(id uint64) {
