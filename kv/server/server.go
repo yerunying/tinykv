@@ -223,24 +223,234 @@ func (server *Server) KvCommit(_ context.Context, req *kvrpcpb.CommitRequest) (*
 	return &kvrpcpb.CommitResponse{}, nil
 }
 
+// KvScan在客户端“需要读一段key”时触发
 func (server *Server) KvScan(_ context.Context, req *kvrpcpb.ScanRequest) (*kvrpcpb.ScanResponse, error) {
-	// Your Code Here (4C).
-	return nil, nil
+	reader, err := server.storage.Reader(req.Context)
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.ScanResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	defer reader.Close()
+
+	txn := mvcc.NewMvccTxn(reader, req.Version)
+	scanner := mvcc.NewScanner(req.StartKey, txn)
+	defer scanner.Close()
+
+	resp := &kvrpcpb.ScanResponse{}
+	for i := uint32(0); i < req.Limit; i++ {
+		key, value, err := scanner.Next()
+		if err != nil {
+			// 单个key的问题（比如被锁）记在对应的KvPair里，不中断整个扫描
+			if keyErr, ok := err.(*mvcc.KeyError); ok {
+				resp.Pairs = append(resp.Pairs, &kvrpcpb.KvPair{
+					Error: &keyErr.KeyError,
+					Key:   key,
+				})
+				continue
+			}
+			return nil, err
+		}
+		if key == nil {
+			break
+		}
+		resp.Pairs = append(resp.Pairs, &kvrpcpb.KvPair{Key: key, Value: value})
+	}
+	return resp, nil
 }
 
 func (server *Server) KvCheckTxnStatus(_ context.Context, req *kvrpcpb.CheckTxnStatusRequest) (*kvrpcpb.CheckTxnStatusResponse, error) {
-	// Your Code Here (4C).
-	return nil, nil
+	keys := [][]byte{req.PrimaryKey}
+	server.Latches.WaitForLatches(keys)
+	defer server.Latches.ReleaseLatches(keys)
+
+	reader, err := server.storage.Reader(req.Context)
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.CheckTxnStatusResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	defer reader.Close()
+
+	// StartTS用“被检查的那个事务”的LockTs，而不是请求者自己的时间戳
+	txn := mvcc.NewMvccTxn(reader, req.LockTs)
+
+	lock, err := txn.GetLock(req.PrimaryKey)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := &kvrpcpb.CheckTxnStatusResponse{Action: kvrpcpb.Action_NoAction}
+
+	if lock != nil && lock.Ts == txn.StartTS {
+		// 主键还锁着，看TTL。注意只比较物理时间
+		// 时间戳低位是逻辑计数，直接相减会算出荒谬的差值
+		now := mvcc.PhysicalTime(req.CurrentTs)
+		lockedAt := mvcc.PhysicalTime(lock.Ts)
+		if now > lockedAt && now-lockedAt > lock.Ttl { // 超时了：替它回滚主键
+			txn.DeleteValue(req.PrimaryKey)
+			txn.DeleteLock(req.PrimaryKey)
+			txn.PutWrite(req.PrimaryKey, txn.StartTS, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    mvcc.WriteKindRollback,
+			})
+			resp.Action = kvrpcpb.Action_TTLExpireRollback
+		} else { // 还活着，把TTL告诉客户端
+			resp.LockTtl = lock.Ttl
+		}
+	} else { // 没有属于它的锁：去write CF看它到底怎么了
+		write, commitTs, err := txn.CurrentWrite(req.PrimaryKey)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case write == nil: // 什么痕迹都没有 → 留一条回滚墓碑，防止迟到的prewrite成功
+			txn.PutWrite(req.PrimaryKey, txn.StartTS, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    mvcc.WriteKindRollback,
+			})
+			resp.Action = kvrpcpb.Action_LockNotExistRollback
+		case write.Kind == mvcc.WriteKindRollback: // 已回滚：CommitVersion保持0
+		default: // 已提交：把提交时间告诉客户端
+			resp.CommitVersion = commitTs
+		}
+	}
+
+	if len(txn.Writes()) > 0 {
+		server.Latches.Validate(txn, keys)
+
+		err = server.storage.Write(req.Context, txn.Writes())
+		if err != nil {
+			if regionErr, ok := err.(*raft_storage.RegionError); ok {
+				return &kvrpcpb.CheckTxnStatusResponse{RegionError: regionErr.RequestErr}, nil
+			}
+			return nil, err
+		}
+	}
+	return resp, nil
 }
 
 func (server *Server) KvBatchRollback(_ context.Context, req *kvrpcpb.BatchRollbackRequest) (*kvrpcpb.BatchRollbackResponse, error) {
-	// Your Code Here (4C).
-	return nil, nil
+	server.Latches.WaitForLatches(req.Keys)
+	defer server.Latches.ReleaseLatches(req.Keys)
+
+	reader, err := server.storage.Reader(req.Context)
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.BatchRollbackResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	defer reader.Close()
+
+	txn := mvcc.NewMvccTxn(reader, req.StartVersion)
+
+	for _, key := range req.Keys {
+		lock, err := txn.GetLock(key)
+		if err != nil {
+			return nil, err
+		}
+
+		if lock != nil && lock.Ts == txn.StartTS {
+			// 自己的锁：删掉prewrite写的值、拆锁、留一条“已回滚”凭据
+			txn.DeleteValue(key)
+			txn.DeleteLock(key)
+			txn.PutWrite(key, txn.StartTS, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    mvcc.WriteKindRollback,
+			})
+			continue
+		}
+
+		// 没有自己的锁：看write CF里是否已经有了结论
+		write, _, err := txn.CurrentWrite(key)
+		if err != nil {
+			return nil, err
+		}
+		if write != nil && write.Kind != mvcc.WriteKindRollback {
+			// 已经提交的事务不能回滚
+			return &kvrpcpb.BatchRollbackResponse{Error: &kvrpcpb.KeyError{
+				Abort: "transaction has already been committed",
+			}}, nil
+		}
+		if write == nil {
+			// 什么都没有：也要留一条回滚凭据，防止一个迟到的prewrite之后把这批key又锁上
+			txn.PutWrite(key, txn.StartTS, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    mvcc.WriteKindRollback,
+			})
+		}
+	}
+
+	server.Latches.Validate(txn, req.Keys)
+
+	err = server.storage.Write(req.Context, txn.Writes())
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.BatchRollbackResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	return &kvrpcpb.BatchRollbackResponse{}, nil
 }
 
 func (server *Server) KvResolveLock(_ context.Context, req *kvrpcpb.ResolveLockRequest) (*kvrpcpb.ResolveLockResponse, error) {
-	// Your Code Here (4C).
-	return nil, nil
+	reader, err := server.storage.Reader(req.Context)
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.ResolveLockResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	defer reader.Close()
+
+	// 请求只给了start_version，所以要扫一遍lock CF找出属于这个事务的所有锁
+	txn := mvcc.NewMvccTxn(reader, req.StartVersion)
+
+	pairs, err := mvcc.AllLocksForTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	if len(pairs) == 0 {
+		return &kvrpcpb.ResolveLockResponse{}, nil
+	}
+
+	keys := make([][]byte, 0, len(pairs))
+	for _, pair := range pairs {
+		keys = append(keys, pair.Key)
+	}
+	server.Latches.WaitForLatches(keys)
+	defer server.Latches.ReleaseLatches(keys)
+
+	for _, pair := range pairs {
+		if req.CommitVersion == 0 { // 回滚：和KvBatchRollback的单key逻辑一样
+			txn.DeleteValue(pair.Key)
+			txn.DeleteLock(pair.Key)
+			txn.PutWrite(pair.Key, txn.StartTS, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    mvcc.WriteKindRollback,
+			})
+		} else { // 提交：和KvCommit的单key逻辑一样，操作类型取自锁
+			txn.PutWrite(pair.Key, req.CommitVersion, &mvcc.Write{
+				StartTS: txn.StartTS,
+				Kind:    pair.Lock.Kind,
+			})
+			txn.DeleteLock(pair.Key)
+		}
+	}
+
+	server.Latches.Validate(txn, keys)
+
+	err = server.storage.Write(req.Context, txn.Writes())
+	if err != nil {
+		if regionErr, ok := err.(*raft_storage.RegionError); ok {
+			return &kvrpcpb.ResolveLockResponse{RegionError: regionErr.RequestErr}, nil
+		}
+		return nil, err
+	}
+	return &kvrpcpb.ResolveLockResponse{}, nil
 }
 
 // SQL push down commands.
